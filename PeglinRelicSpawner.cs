@@ -1,12 +1,11 @@
-﻿using BepInEx;
-using HarmonyLib;
-using Relics;
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using BepInEx;
+using HarmonyLib;
+using Relics;
 using UnityEngine;
-using Object = UnityEngine.Object;
 
 namespace PeglinRelicSpawner;
 
@@ -15,22 +14,27 @@ public sealed class RelicSpawnerPlugin : BaseUnityPlugin
 {
     private const string PluginGuid = "jj.peglin.relicspawner";
     private const string PluginName = "Peglin Relic Spawner";
-    private const string PluginVersion = "0.1.0";
+    private const string PluginVersion = "0.2.0";
 
-    private bool _visible;
-    private bool _hideAlreadyOwned = true;
-
-    private Rect _windowRect = new Rect(80, 80, 680, 720);
-    private Vector2 _scroll;
-    private string _search = "";
+    private const float RelicIconSize = 56f;
 
     private static RelicSpawnerPlugin _instance;
     private static RelicManager _capturedRelicManager;
+    private readonly List<Relic> _allRelics = new();
+
+    private readonly Dictionary<RelicEffect, RelicIcon> _iconCache = new();
+    private readonly HashSet<RelicEffect> _missingIconLogged = new();
 
     private Harmony _harmony;
+    private bool _hideAlreadyOwned = true;
 
     private RelicManager _relicManager;
-    private readonly List<Relic> _allRelics = new();
+    private Vector2 _scroll;
+    private string _search = "";
+
+    private bool _visible;
+
+    private Rect _windowRect = new(80, 80, 680, 720);
 
     private void Awake()
     {
@@ -77,20 +81,18 @@ public sealed class RelicSpawnerPlugin : BaseUnityPlugin
 
     private bool HandleMenuHotkeys()
     {
-        Event e = Event.current;
+        var e = Event.current;
 
         if (e == null)
             return false;
 
         if (e.type == EventType.KeyDown)
-        {
             if (e.keyCode == KeyCode.F8 || e.keyCode == KeyCode.Escape)
             {
                 CloseMenu();
                 e.Use();
                 return true;
             }
-        }
 
         return false;
     }
@@ -106,14 +108,11 @@ public sealed class RelicSpawnerPlugin : BaseUnityPlugin
 
     private void DrawWindow(int id)
     {
-        GUILayout.Label("Press F8 to close.");
+        GUILayout.Label("Press Escape to close.");
 
         GUILayout.BeginHorizontal();
 
-        if (GUILayout.Button("Refresh", GUILayout.Width(100)))
-        {
-            RefreshRelics();
-        }
+        if (GUILayout.Button("Refresh", GUILayout.Width(100))) RefreshRelics();
 
         if (GUILayout.Button("Close", GUILayout.Width(100)))
         {
@@ -152,10 +151,7 @@ public sealed class RelicSpawnerPlugin : BaseUnityPlugin
 
         _scroll = GUILayout.BeginScrollView(_scroll);
 
-        foreach (Relic relic in FilterRelics())
-        {
-            DrawRelicRow(relic);
-        }
+        foreach (var relic in FilterRelics()) DrawRelicRow(relic);
 
         GUILayout.EndScrollView();
 
@@ -164,54 +160,192 @@ public sealed class RelicSpawnerPlugin : BaseUnityPlugin
 
     private void DrawRelicRow(Relic relic)
     {
-        string displayName = GetRelicDisplayName(relic);
-        string effectName = relic.effect.ToString();
-        string rarity = relic.globalRarity.ToString();
+        var displayName = GetRelicDisplayName(relic);
+        var effectName = relic.effect.ToString();
+        var rarity = relic.globalRarity.ToString();
 
-        bool owned = IsRelicOwned(relic);
+        var owned = IsRelicOwned(relic);
 
-        GUILayout.BeginHorizontal("box");
+        GUILayout.BeginHorizontal("box", GUILayout.Height(68));
+
+        var iconRect = GUILayoutUtility.GetRect(
+            RelicIconSize,
+            RelicIconSize,
+            GUILayout.Width(RelicIconSize),
+            GUILayout.Height(RelicIconSize)
+        );
+
+        DrawRelicIcon(iconRect, relic);
 
         GUILayout.BeginVertical();
         GUILayout.Label(displayName);
         GUILayout.Label($"{effectName} | {rarity}" + (owned ? " | OWNED" : ""));
         GUILayout.EndVertical();
 
+        GUILayout.FlexibleSpace();
+
         GUI.enabled = !owned;
 
-        if (GUILayout.Button("Add", GUILayout.Width(90), GUILayout.Height(42)))
-        {
-            TryAddRelic(relic);
-        }
+        if (GUILayout.Button("Add", GUILayout.Width(90), GUILayout.Height(50))) TryAddRelic(relic);
 
         GUI.enabled = true;
 
         GUILayout.EndHorizontal();
     }
 
+    private void DrawRelicIcon(Rect rect, Relic relic)
+    {
+        var icon = GetRelicIcon(relic);
+
+        if (icon.Sprite != null)
+        {
+            DrawSprite(rect, icon.Sprite);
+            return;
+        }
+
+        if (icon.Texture != null)
+        {
+            GUI.DrawTexture(rect, icon.Texture, ScaleMode.ScaleToFit, true);
+            return;
+        }
+
+        GUI.Box(rect, "?");
+    }
+
+    private RelicIcon GetRelicIcon(Relic relic)
+    {
+        if (relic == null)
+            return default;
+
+        if (_iconCache.TryGetValue(relic.effect, out var cached))
+            return cached;
+
+        var icon = FindRelicIconViaReflection(relic);
+
+        _iconCache[relic.effect] = icon;
+
+        if (!icon.HasIcon && _missingIconLogged.Add(relic.effect))
+            Logger.LogWarning($"No icon found for relic: {GetRelicDisplayName(relic)} / {relic.effect}");
+
+        return icon;
+    }
+
+    private RelicIcon FindRelicIconViaReflection(Relic relic)
+    {
+        var type = relic.GetType();
+
+        var flags =
+            BindingFlags.Instance |
+            BindingFlags.Public |
+            BindingFlags.NonPublic;
+
+        List<MemberInfo> candidates = new();
+
+        candidates.AddRange(type.GetFields(flags));
+        candidates.AddRange(type.GetProperties(flags).Where(p => p.GetIndexParameters().Length == 0));
+
+        foreach (var member in candidates.OrderByDescending(m => LooksLikeIconMember(m.Name)))
+        {
+            object value = null;
+
+            try
+            {
+                switch (member)
+                {
+                    case FieldInfo field:
+                        value = field.GetValue(relic);
+                        break;
+
+                    case PropertyInfo property:
+                        if (property.CanRead)
+                            value = property.GetValue(relic, null);
+                        break;
+                }
+            }
+            catch
+            {
+                continue;
+            }
+
+            if (value is Sprite sprite)
+            {
+                Logger.LogInfo($"Using Sprite icon member for {relic.effect}: {member.Name}");
+                return new RelicIcon
+                {
+                    Sprite = sprite
+                };
+            }
+
+            if (value is Texture texture)
+            {
+                Logger.LogInfo($"Using Texture icon member for {relic.effect}: {member.Name}");
+                return new RelicIcon
+                {
+                    Texture = texture
+                };
+            }
+        }
+
+        return default;
+    }
+
+    private static bool LooksLikeIconMember(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+            return false;
+
+        var lower = name.ToLowerInvariant();
+
+        return lower.Contains("icon") ||
+               lower.Contains("sprite") ||
+               lower.Contains("image") ||
+               lower.Contains("art") ||
+               lower.Contains("texture") ||
+               lower.Contains("display");
+    }
+
+    private static void DrawSprite(Rect rect, Sprite sprite)
+    {
+        if (sprite == null || sprite.texture == null)
+        {
+            GUI.Box(rect, "?");
+            return;
+        }
+
+        var texture = sprite.texture;
+        var textureRect = sprite.textureRect;
+
+        var uv = new Rect(
+            textureRect.x / texture.width,
+            textureRect.y / texture.height,
+            textureRect.width / texture.width,
+            textureRect.height / texture.height
+        );
+
+        GUI.DrawTextureWithTexCoords(rect, texture, uv, true);
+    }
+
     private IEnumerable<Relic> FilterRelics()
     {
-        string s = (_search ?? "").Trim();
+        var s = (_search ?? "").Trim();
 
-        foreach (Relic relic in _allRelics)
+        foreach (var relic in _allRelics)
         {
             if (relic == null)
                 continue;
 
-            bool owned = IsRelicOwned(relic);
+            var owned = IsRelicOwned(relic);
 
             if (_hideAlreadyOwned && owned)
                 continue;
 
-            string displayName = GetRelicDisplayName(relic);
-            string effectName = relic.effect.ToString();
+            var displayName = GetRelicDisplayName(relic);
+            var effectName = relic.effect.ToString();
 
             if (string.IsNullOrWhiteSpace(s) ||
                 displayName.IndexOf(s, StringComparison.OrdinalIgnoreCase) >= 0 ||
                 effectName.IndexOf(s, StringComparison.OrdinalIgnoreCase) >= 0)
-            {
                 yield return relic;
-            }
         }
     }
 
@@ -221,9 +355,7 @@ public sealed class RelicSpawnerPlugin : BaseUnityPlugin
             return;
 
         if (!ReferenceEquals(_capturedRelicManager, manager))
-        {
             Logger.LogInfo($"Captured RelicManager from {source}: {manager}");
-        }
 
         _capturedRelicManager = manager;
         _relicManager = manager;
@@ -241,7 +373,7 @@ public sealed class RelicSpawnerPlugin : BaseUnityPlugin
             return;
         }
 
-        foreach (Relic relic in FindRelicsFromRelicManager(_relicManager))
+        foreach (var relic in FindRelicsFromRelicManager(_relicManager))
         {
             if (relic == null)
                 continue;
@@ -267,16 +399,16 @@ public sealed class RelicSpawnerPlugin : BaseUnityPlugin
     {
         string[] knownPoolFieldNames =
         {
-        "CommonRelicPool",
-        "RareRelicPool",
-        "BossRelicPool",
-        "RareScenarioRelicPool",
-        "UnavailableRelicPool"
-    };
+            "CommonRelicPool",
+            "RareRelicPool",
+            "BossRelicPool",
+            "RareScenarioRelicPool",
+            "UnavailableRelicPool"
+        };
 
-        foreach (string fieldName in knownPoolFieldNames)
+        foreach (var fieldName in knownPoolFieldNames)
         {
-            FieldInfo field = AccessTools.Field(typeof(RelicManager), fieldName);
+            var field = AccessTools.Field(typeof(RelicManager), fieldName);
 
             if (field == null)
             {
@@ -284,49 +416,50 @@ public sealed class RelicSpawnerPlugin : BaseUnityPlugin
                 continue;
             }
 
-            object value = field.GetValue(manager);
+            var value = field.GetValue(manager);
 
             if (value is List<Relic> relicList)
             {
                 Logger.LogInfo($"Reading {fieldName}, count={relicList.Count}");
 
-                foreach (Relic relic in relicList)
+                foreach (var relic in relicList)
                     yield return relic;
             }
             else if (value is Relic[] relicArray)
             {
                 Logger.LogInfo($"Reading {fieldName}, count={relicArray.Length}");
 
-                foreach (Relic relic in relicArray)
+                foreach (var relic in relicArray)
                     yield return relic;
             }
             else
             {
-                Logger.LogWarning($"{fieldName} exists but is not List<Relic> or Relic[]. Actual type: {value?.GetType().FullName ?? "<null>"}");
+                Logger.LogWarning(
+                    $"{fieldName} exists but is not List<Relic> or Relic[]. Actual type: {value?.GetType().FullName ?? "<null>"}");
             }
         }
 
-        BindingFlags flags =
+        var flags =
             BindingFlags.Instance |
             BindingFlags.Public |
             BindingFlags.NonPublic;
 
-        foreach (FieldInfo field in typeof(RelicManager).GetFields(flags))
+        foreach (var field in typeof(RelicManager).GetFields(flags))
         {
-            object value = field.GetValue(manager);
+            var value = field.GetValue(manager);
 
             if (value is List<Relic> relicList)
             {
                 Logger.LogInfo($"Fallback reading relic list field: {field.Name}, count={relicList.Count}");
 
-                foreach (Relic relic in relicList)
+                foreach (var relic in relicList)
                     yield return relic;
             }
             else if (value is Relic[] relicArray)
             {
                 Logger.LogInfo($"Fallback reading relic array field: {field.Name}, count={relicArray.Length}");
 
-                foreach (Relic relic in relicArray)
+                foreach (var relic in relicArray)
                     yield return relic;
             }
         }
@@ -334,27 +467,27 @@ public sealed class RelicSpawnerPlugin : BaseUnityPlugin
 
     private IEnumerable<Relic> FindRelicsFromRelicSetObject(object relicSet)
     {
-        BindingFlags flags =
+        var flags =
             BindingFlags.Instance |
             BindingFlags.Public |
             BindingFlags.NonPublic;
 
-        foreach (FieldInfo field in relicSet.GetType().GetFields(flags))
+        foreach (var field in relicSet.GetType().GetFields(flags))
         {
-            object value = field.GetValue(relicSet);
+            var value = field.GetValue(relicSet);
 
             if (value is List<Relic> relicList)
             {
                 Logger.LogInfo($"Reading RelicSet list field: {field.Name}, count={relicList.Count}");
 
-                foreach (Relic relic in relicList)
+                foreach (var relic in relicList)
                     yield return relic;
             }
             else if (value is Relic[] relicArray)
             {
                 Logger.LogInfo($"Reading RelicSet array field: {field.Name}, count={relicArray.Length}");
 
-                foreach (Relic relic in relicArray)
+                foreach (var relic in relicArray)
                     yield return relic;
             }
         }
@@ -417,12 +550,20 @@ public sealed class RelicSpawnerPlugin : BaseUnityPlugin
         return relic.effect.ToString();
     }
 
+    private struct RelicIcon
+    {
+        public Sprite Sprite;
+        public Texture Texture;
+
+        public bool HasIcon => Sprite != null || Texture != null;
+    }
+
     [HarmonyPatch(typeof(RelicManager), nameof(RelicManager.AddRelic))]
     private static class RelicManager_AddRelic_CapturePatch
     {
         private static void Prefix(RelicManager __instance, Relic relic)
         {
-            string relicName = relic == null
+            var relicName = relic == null
                 ? "<null relic>"
                 : $"{relic.englishDisplayName} / {relic.effect}";
 
